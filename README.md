@@ -10,7 +10,7 @@ Proiect de semestru pentru laboratorul **CV 3**: un model de rețea neuronală c
 | **Set de date** | [IAM Handwriting Database 3.0](https://fki.tic.heia-fr.ch/databases/iam-handwriting-database): 115.320 de cuvinte etichetate, scrise de 657 de autori |
 | **Model** | CRNN: extractor convoluțional (CNN) + LSTM bidirecțional + strat de clasificare pe caractere, antrenat cu funcția de cost CTC |
 | **Metrica** | CER (*Character Error Rate*) - principală; WER (*Word Error Rate*) - secundară |
-| **Augmentare generativă** | imagini sintetice de cuvinte generate de un model condiționat pe text (GAN sau VAE), adăugate doar în setul de antrenare |
+| **Augmentare generativă** | imagini sintetice de cuvinte generate de un GAN condiționat pe text (în stilul ScrabbleGAN), antrenat doar pe setul de antrenare și adăugate doar în acesta |
 | **Framework** | PyTorch |
 | **Hardware** | NVIDIA GeForce RTX 5070 Ti (16 GB) |
 
@@ -32,7 +32,11 @@ Proiect de semestru pentru laboratorul **CV 3**: un model de rețea neuronală c
 │   ├── plots.py       # graficele de antrenare / validare / testare
 │   ├── checkpoint.py  # salvarea și încărcarea progresului (model, optimizator, scheduler, epocă, RNG)
 │   ├── utils.py       # seed, starea RNG, decodarea CTC, metricile CER / WER
-│   └── generative/    # (S12) modelul generativ pentru augmentare
+│   ├── compare.py     # compararea rulărilor fără / cu augmentare (tabel și grafice)
+│   └── generative/    # (S12) augmentarea generativă
+│       ├── model.py      # GAN condiționat pe text: generator, discriminator, recunoscător auxiliar
+│       ├── train_gan.py  # antrenarea GAN-ului (doar pe train)
+│       └── generate.py   # generarea imaginilor sintetice (data/synthetic/...)
 ├── requirements.txt
 └── README.md
 ```
@@ -229,3 +233,165 @@ Modelul este evaluat pe setul de test (autori nevăzuți la antrenare), cu aceea
 - `plot_history`: evoluția funcției de cost pe train și validare, CER / WER pe validare (cu epoca celui mai bun model marcată) și rata de învățare; actualizat după fiecare epocă și, la testare, completat cu rezultatele pe test;
 - `plot_test_analysis`: erorile pe test în funcție de lungimea cuvântului;
 - `plot_examples`: imagini de test cu eticheta reală și predicția.
+
+## Augmentarea generativă (`src/generative/`)
+
+Setul de antrenare este completat cu imagini sintetice de cuvinte, generate de un **GAN condiționat pe text**, în stilul
+ScrabbleGAN (Fogel et al., *ScrabbleGAN: Semi-Supervised Varying Length Handwritten Text Generation*, CVPR 2020). Apoi
+CRNN-ul este reantrenat de la zero, cu aceiași hiperparametri, și comparat cu modelul antrenat doar pe imagini reale.
+
+**Seturile de validare și de test rămân nealterate**: imaginile sintetice se adaugă doar în train, iar alfabetul și
+normalizarea se calculează în continuare doar pe imaginile reale de train. GAN-ul este antrenat doar pe cuvintele
+autorilor din train (aceeași împărțire pe autori, cu același seed), deci nu vede niciodată scrisul din val sau test.
+
+### Modelul generativ (`src/generative/model.py`)
+
+Un cuvânt este o succesiune de litere, așa că generatorul îl construiește literă cu literă: fiecare caracter primește un
+petic de 32 × 16 pixeli, iar convoluțiile leagă peticele vecine, ca literele să se unească între ele. Lățimea imaginii
+depinde de lungimea textului (16 px pe caracter, cel mult 16 caractere), deci se poate genera orice cuvânt.
+
+| Rețea | Intrare → ieșire | Rol |
+| --- | --- | --- |
+| Generatorul G | text (indecșii caracterelor) + stil `z ~ N(0, I)` (128 de valori) → imagine 1 × 32 × (16 · L) | scrie textul cerut; `z` controlează stilul (grosime, înclinare, mărimea literelor), injectat în fiecare bloc prin BatchNorm condiționat |
+| Discriminatorul D | imagine 1 × 32 × 256 → un scor (din trăsăturile tuturor zonelor, însumate) | deosebește scrisul real de cel generat; forțează imagini realiste |
+| Recunoscătorul R | imagine 1 × 32 × 256 → log-probabilități (64 de pași × clase) | citește imaginile (CTC); antrenat doar pe imagini reale; forțează G să scrie exact textul cerut |
+
+La fiecare iterație: D se antrenează cu pierderea *hinge* (reale vs. generate), R cu CTC pe imaginile reale, iar G cu
+suma dintre pierderea adversarială (să păcălească D) și pierderea CTC a lui R pe imaginile generate (să fie citit textul
+cerut). Gradientul CTC este rescalat la mărimea celui adversarial (`--alpha`), ca niciunul să nu-l domine pe celălalt.
+Pentru stabilitate: normalizare spectrală în G și D, Adam cu `beta1 = 0`, iar la generare se folosește media
+exponențială a ponderilor lui G (EMA). Pe GPU-urile care suportă `bfloat16` (de exemplu seria RTX 50), antrenarea folosește automat
+precizie mixtă (`--no_amp` o dezactivează). Afișarea arhitecturii: `python -m src.generative.model`.
+
+### Pașii augmentării
+
+1. **Referința** (modelul fără augmentare), dacă nu există deja:
+
+   ```bash
+   python -m src.train --data_dir data --run_dir checkpoints/crnn
+   python -m src.test --checkpoint checkpoints/crnn/best.pt --data_dir data
+   ```
+
+2. **Antrenarea GAN-ului** (doar pe train; reluare cu `--resume auto`):
+
+   ```bash
+   python -m src.generative.train_gan --data_dir data --iters 60000
+   ```
+
+   (În experimentul din secțiunea *Rezultate*: `--iters 20000`, aproximativ 3 ore pe un Tesla T4.)
+
+   În `checkpoints/gan/` se salvează checkpoint-ul (`last.pt`), graficul `gan_curves.png` și, la fiecare 1.000 de
+   iterații, `samples/iter_XXXXXX.png` (aceleași cuvinte, scrise în 4 stiluri). Calitatea se urmărește în
+   `gan_curves.png` prin CER-ul lui R pe imaginile generate: cu cât e mai mic, cu atât imaginile sunt mai lizibile.
+
+3. **Generarea imaginilor sintetice** (în `data/synthetic/gan/`, cu `labels.tsv` și o grilă de exemple `samples.png`):
+
+   ```bash
+   python -m src.generative.generate --checkpoint checkpoints/gan/last.pt --data_dir data --n 20000
+   ```
+
+   Textele sunt cuvinte din train, cu frecvența lor reală (`--lexicon unique`: uniform din cuvintele distincte;
+   sau un fișier cu un cuvânt pe rând). `--max_cer 0` păstrează doar imaginile citite corect de R (filtrarea imaginilor
+   ilizibile), iar `--truncation 1.5` dă stiluri mai obișnuite, dar mai puțin variate.
+
+4. **Reantrenarea CRNN cu augmentare**, într-un folder separat (val și test identice cu referința):
+
+   ```bash
+   python -m src.train --data_dir data --synthetic_dir data/synthetic/gan --run_dir checkpoints/crnn_gan
+   python -m src.test --checkpoint checkpoints/crnn_gan/best.pt --data_dir data
+   ```
+
+   `--synthetic_count N` folosește doar N imagini sintetice (eșantion aleator, seed fix), pentru a compara mai multe
+   proporții reale / sintetice. Opțiunea de augmentare rămâne în proiect indiferent de rezultat.
+
+5. **Compararea rulărilor**:
+
+   ```bash
+   python -m src.compare --runs checkpoints/crnn checkpoints/crnn_gan --names "fără augmentare" "cu GAN" --data_dir data
+   ```
+
+   Rezultate în `outputs/augmentation/`:
+
+   | Fișier | Conținut |
+   | --- | --- |
+   | `comparison.md` | CER / WER / cuvinte exacte pe test, cu diferența față de referință; cuvintele de test care trec din greșit în corect și invers; CER pe lungimi de cuvânt și pe cuvinte din / din afara vocabularului de train |
+   | `comparison_curves.png` | CER pe validare și funcția de cost pe epoci, pentru ambele rulări |
+   | `comparison_by_length.png` | CER pe test în funcție de lungimea cuvântului |
+   | `comparison_vocabulary.png` | CER pe test pentru cuvintele care apar / nu apar în textele de train |
+
+### Cum se interpretează rezultatul
+
+Augmentarea poate să îmbunătățească sau să înrăutățească performanța; ambele rezultate sunt valide și se analizează:
+
+- **Îmbunătățire**: modelul vede mai multe variații de scris și mai multe exemple pentru cuvintele și literele rare;
+  efectul se vede de obicei mai ales la cuvintele lungi și la cele rare.
+- **Înrăutățire**: imaginile generate diferă sistematic de cele reale (de exemplu sunt mai curate, mai uniforme sau
+  conțin artefacte), iar modelul învață și aceste diferențe; sau imaginile ilizibile au etichete greșite (zgomot în
+  etichete). Variante de verificat: filtrarea cu `--max_cer 0`, mai puține imagini (`--synthetic_count`) sau un GAN
+  antrenat mai mult.
+- Cu imagini sintetice în plus, o epocă are mai multe batch-uri; graficul `comparison_curves.png` arată dacă diferența
+  vine din date sau doar din numărul de pași de antrenare.
+
+### Rezultate
+
+Experimentul complet (GAN, generare, trei antrenări CRNN, testare și comparație) a rulat pe Kaggle, pe 2 × Tesla T4, în
+aproximativ 7 ore. Setări: GAN antrenat 20.000 de iterații (`--iters 20000`), câte 20.000 de imagini sintetice adăugate
+la cele ~81.000 de cuvinte reale de train, CRNN cu hiperparametrii impliciți (60 de epoci). Au fost comparate trei rulări:
+
+- **fără augmentare** - referința, doar imagini reale;
+- **cu GAN** - 20.000 de imagini generate, fără filtrare;
+- **cu GAN, filtrat** - 20.000 de imagini generate și citite corect de R (`--max_cer 0`; au fost respinse 1.198 din 21.248).
+
+La finalul antrenării, R citește greșit 2,1% din caracterele imaginilor generate (față de 0,0% pe imaginile reale din
+batch), deci textul generat este în mare parte lizibil și corect.
+
+| Rulare | Epoca celui mai bun model | CER val | CER test | WER test | Cuvinte exacte | Δ CER test |
+| --- | --- | --- | --- | --- | --- | --- |
+| fără augmentare | 59 | 11,81% | 11,06% | 27,56% | 72,48% | - |
+| cu GAN | 59 | 12,22% | 11,04% | 27,10% | 72,94% | −0,02 pp |
+| cu GAN, filtrat | 60 | 11,92% | 11,62% | 28,70% | 71,34% | +0,56 pp |
+
+Setul de test are 6.686 de cuvinte de la 65 de autori nevăzuți la antrenare.
+
+Cuvinte de test recunoscute diferit față de referință (test McNemar exact pe cuvintele care se schimbă):
+
+| Rulare | greșit → corect | corect → greșit | p |
+| --- | --- | --- | --- |
+| cu GAN | 432 | 401 | 0,30 |
+| cu GAN, filtrat | 360 | 436 | 0,008 |
+
+CER pe test în funcție de lungimea cuvântului și de apariția lui în textele de train:
+
+| Rulare | 1 | 2-3 | 4-5 | 6-7 | 8-10 | 11+ | în vocabular (6.049) | în afara lui (637) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fără augmentare | 11,11% | 6,03% | 11,11% | 13,72% | 12,59% | 13,27% | 10,08% | 15,73% |
+| cu GAN | 11,01% | 5,58% | 10,83% | 13,75% | 13,13% | 13,73% | 9,96% | 16,21% |
+| cu GAN, filtrat | 12,22% | 6,62% | 11,61% | 14,19% | 13,28% | 13,57% | 10,57% | 16,62% |
+
+### Analiza rezultatelor
+
+- **Augmentarea cu GAN nu schimbă semnificativ performanța.** CER pe test scade cu doar 0,02 pp, iar WER cu 0,46 pp.
+  La nivel de cuvânt, câștigurile (432) și pierderile (401) aproape se compensează (p = 0,30), deci diferența este în
+  limita variației dintre două antrenări. Pe validare, modelul augmentat este chiar puțin mai slab (12,22% față de 11,81%).
+- **Unde ajută și unde nu.** Modelul augmentat este puțin mai bun pe cuvintele scurte și medii (2-5 caractere) și pe
+  cuvintele care apar în textele de train, dar puțin mai slab pe cuvintele lungi (8+ caractere) și pe cele din afara
+  vocabularului de train (16,21% față de 15,73%). Explicația probabilă: GAN-ul generează doar cuvinte din vocabularul de
+  train, cu frecvența lor reală, deci întărește cuvintele deja frecvente (multe scurte: „the”, „of”, „and”) și nu aduce
+  cuvinte noi. În plus, cuvintele lungi generate sunt mai greu de scris corect de G, deci acolo zgomotul este mai mare.
+- **Filtrarea înrăutățește rezultatul, semnificativ** (+0,56 pp CER, 436 de cuvinte stricate față de 360 reparate,
+  p = 0,008). Filtrul păstrează doar imaginile pe care R le citește perfect, adică exact imaginile „ușoare”, cu scris
+  curat și uniform; cele respinse sunt tocmai cele mai variate. Setul filtrat este deci și mai departe de diversitatea
+  scrisului real, iar modelul se adaptează la stilul GAN-ului în loc să învețe variații noi. Câștigul din eliminarea
+  etichetelor greșite (~6% din imagini) nu compensează pierderea de diversitate.
+- **Dinamica antrenării.** Curbele de validare (`comparison_curves.png`) arată că modelele augmentate scad mai repede în
+  primele ~10 epoci (mai mulți pași pe epocă, cu 25% mai multe batch-uri), dar după epoca ~40 cele trei curbe se suprapun.
+  În primele epoci, funcția de cost pe train este mai mică la modelele augmentate: imaginile generate sunt mai ușor de
+  recunoscut decât cele reale.
+- **Limitări.** Câte o singură rulare pentru fiecare variantă (diferențele de sub ~0,3 pp pot fi doar variație între
+  rulări); cele mai bune modele sunt la epoca 59-60, deci nicio antrenare nu s-a stabilizat complet în 60 de epoci;
+  GAN-ul a fost antrenat doar 20.000 de iterații (diversitatea stilurilor este limitată).
+- **Concluzie.** Pentru acest model și acest set de date, augmentarea cu GAN-ul antrenat pe aceleași date de train nu
+  aduce un câștig măsurabil, iar varianta filtrată îl înrăutățește. Opțiunea de augmentare rămâne în proiect
+  (`--synthetic_dir`, `--synthetic_count`); direcții de încercat: un lexicon extern (cuvinte care nu apar în train), o
+  proporție mai mică de imagini sintetice, un GAN antrenat mai mult și folosirea imaginilor sintetice doar la
+  pre-antrenare, urmată de fine-tuning pe imaginile reale.
