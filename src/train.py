@@ -6,6 +6,8 @@ Reluarea unei antrenări întrerupte (aceiași hiperparametri, ordinea datelor �
     python -m src.train --data_dir data --epochs 60 --resume auto
 Continuarea unei antrenări terminate, cu mai multe epoci:
     python -m src.train --data_dir data --epochs 80 --resume checkpoints/crnn/last.pt
+Antrenarea cu augmentare generativă (imaginile GAN-ului adăugate doar în train; val și test rămân nealterate):
+    python -m src.train --data_dir data --synthetic_dir data/synthetic/gan --run_dir checkpoints/crnn_gan
 
 Fișierele rulării (în ``--run_dir``, implicit ``checkpoints/crnn``):
 - ``last.pt``  - checkpoint-ul ultimei epoci terminate (pentru reluare);
@@ -52,6 +54,9 @@ def parse_args():
     p.add_argument('--no_amp', action='store_true', help='dezactivează precizia mixtă (float16) pe GPU')
     p.add_argument('--resume', default=None, help="checkpoint de la care se reia antrenarea ('auto' = <run_dir>/last.pt)")
     p.add_argument('--max_batches', type=int, default=None, help='limitează batch-urile pe epocă (doar pentru teste rapide)')
+    p.add_argument('--synthetic_dir', default=None,
+                   help='augmentare generativă: folderul cu imaginile generate (labels.tsv), adăugate doar în train')
+    p.add_argument('--synthetic_count', type=int, default=None, help='câte imagini sintetice se folosesc (implicit toate)')
     return p.parse_args()
 
 
@@ -67,10 +72,14 @@ def main():
     if checkpoint is not None:
         # la reluare, seed-ul și arhitectura sunt cele din checkpoint (altfel împărțirea datelor și ponderile nu s-ar potrivi)
         args.seed = checkpoint['train_config']['seed']
+        # aceleași date de antrenare ca în rularea întreruptă (cu sau fără imaginile sintetice)
+        args.synthetic_dir = checkpoint['train_config'].get('synthetic_dir')
+        args.synthetic_count = checkpoint['train_config'].get('synthetic_count')
 
     set_seed(args.seed, args.deterministic)
     loaders, charset, info = get_dataloaders(args.data_dir, batch_size=args.batch_size,
-                                             num_workers=args.num_workers, seed=args.seed)
+                                             num_workers=args.num_workers, seed=args.seed,
+                                             synthetic_dir=args.synthetic_dir, synthetic_count=args.synthetic_count)
     train_generator = loaders['train'].generator
 
     model_config = checkpoint['model_config'] if checkpoint else dict(
@@ -98,7 +107,11 @@ def main():
     train_config = vars(args).copy()
     normalization = {'mean': info['mean'], 'std': info['std']}
     print(f'Dispozitiv: {device}' + (f' ({torch.cuda.get_device_name(0)}), AMP: {use_amp}' if device.type == 'cuda' else ''))
-    print(f"Date: {info['n_words']} cuvinte; alfabet {len(charset.chars)} caractere + blank")
+    print(f"Date: {info['n_words']} cuvinte reale; alfabet {len(charset.chars)} caractere + blank")
+    if args.synthetic_dir:
+        n_real = info['n_words']['train']
+        print(f"Augmentare generativă: +{info['n_synthetic']} imagini sintetice din {args.synthetic_dir} în train "
+              f"({100 * info['n_synthetic'] / (n_real + info['n_synthetic']):.1f}% din train); val și test nealterate")
     print(f'Model CRNN: {count_parameters(model):,} parametri; epocile {start_epoch}-{args.epochs}')
 
     try:

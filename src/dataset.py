@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image, ImageOps
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 from torchvision import transforms
 
 # Imagini cunoscute ca fiind corupte în IAM (fișiere goale sau care nu pot fi citite)
@@ -122,6 +122,27 @@ def read_words(data_dir: Path, keep_bad_segmentation: bool = False) -> list[Samp
             form_id = f'{p1}-{p2}'
             path = images_root / p1 / form_id / f'{word_id}.png'
             samples.append(Sample(word_id, path, text, writers[form_id]))
+    return samples
+
+
+def read_synthetic(synthetic_dir: Path, max_count: int | None = None, seed: int = 42) -> list[Sample]:
+    """Citește imaginile sintetice generate de ``src/generative/generate.py`` (``labels.tsv``: fișier și text).
+
+    Sunt folosite DOAR la antrenare (adăugate în train); val și test rămân nealterate. Cu ``max_count`` se păstrează un
+    eșantion aleator (seed fix) de cel mult ``max_count`` imagini.
+    """
+    synthetic_dir = Path(synthetic_dir)
+    labels = synthetic_dir / 'labels.tsv'
+    if not labels.exists():
+        raise FileNotFoundError(f'Nu am găsit {labels}. Generați imaginile cu python -m src.generative.generate')
+    samples = []
+    with open(labels, encoding='utf-8') as f:
+        for line in f:
+            name, _, text = line.rstrip('\n').partition('\t')
+            if name and text:
+                samples.append(Sample(f'syn-{Path(name).stem}', synthetic_dir / 'images' / name, text, 'synthetic'))
+    if max_count is not None and max_count < len(samples):
+        samples = random.Random(seed).sample(samples, max_count)
     return samples
 
 
@@ -282,7 +303,7 @@ def collate_ctc(batch):
 
 def get_dataloaders(data_dir='data', batch_size: int = 64, num_workers: int = 4, seed: int = 42,
                     augment: bool = True, height: int = IMG_HEIGHT, width: int = IMG_WIDTH,
-                    persistent_workers: bool = False):
+                    persistent_workers: bool = False, synthetic_dir=None, synthetic_count: int | None = None):
     """Creează DataLoader-ele de train / val / test și întoarce și alfabetul + informațiile despre împărțire.
 
     - împărțire pe autori 80/10/10, cu seed fix;
@@ -290,7 +311,10 @@ def get_dataloaders(data_dir='data', batch_size: int = 64, num_workers: int = 4,
     - augmentările se aplică doar pe train; val și test folosesc doar redimensionare, padding și normalizare;
     - ``persistent_workers=False`` (implicit): procesele de încărcare sunt recreate la fiecare epocă și primesc seed-uri
       din generatorul DataLoader-ului, deci ordinea datelor și augmentările unei epoci pot fi refăcute exact la reluarea
-      antrenării din checkpoint (vezi ``src/train.py``).
+      antrenării din checkpoint (vezi ``src/train.py``);
+    - ``synthetic_dir`` (opțional): imaginile generate de GAN sunt adăugate DOAR în train (cel mult ``synthetic_count``),
+      cu aceleași transformări ca imaginile reale de train; alfabetul și normalizarea rămân calculate doar pe imaginile
+      reale, iar val și test sunt identice cu cele fără augmentare.
     """
     samples = read_words(data_dir)
     splits = split_by_writer(samples, seed=seed)
@@ -302,6 +326,14 @@ def get_dataloaders(data_dir='data', batch_size: int = 64, num_workers: int = 4,
                                                          height=height, width=width))
         for name, split in splits.items()
     }
+    n_words = {k: len(v) for k, v in datasets.items()}  # doar imaginile reale
+    n_dropped = {k: v.n_dropped for k, v in datasets.items()}
+    n_synthetic = 0
+    if synthetic_dir is not None:
+        synthetic = IAMWords(read_synthetic(synthetic_dir, synthetic_count, seed), charset,
+                             build_transforms(train=augment, mean=mean, std=std, height=height, width=width))
+        n_synthetic = len(synthetic)
+        datasets['train'] = ConcatDataset([datasets['train'], synthetic])
 
     loader_args = dict(batch_size=batch_size, num_workers=num_workers, collate_fn=collate_ctc,
                        pin_memory=torch.cuda.is_available(), persistent_workers=persistent_workers and num_workers > 0)
@@ -313,9 +345,10 @@ def get_dataloaders(data_dir='data', batch_size: int = 64, num_workers: int = 4,
     }
     info = {
         'mean': mean, 'std': std,
-        'n_words': {k: len(v) for k, v in datasets.items()},
+        'n_words': n_words,
         'n_writers': {k: len({s.writer for s in v}) for k, v in splits.items()},
-        'n_dropped_unknown_chars': {k: v.n_dropped for k, v in datasets.items()},
+        'n_dropped_unknown_chars': n_dropped,
+        'n_synthetic': n_synthetic,
     }
     return loaders, charset, info
 
